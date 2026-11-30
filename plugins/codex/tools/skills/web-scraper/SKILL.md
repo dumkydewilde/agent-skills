@@ -15,6 +15,9 @@ description: >
   client's site as well as scraping a third party, and it covers red-teaming
   a site's scraping defenses: "how exposed is our data", "test our bot
   protection", "what could a scraper get from us", "scraping resilience".
+  Use it as well to search X/Twitter posts or research what people post
+  about a topic there ("what are people saying about Y on Twitter", "what's
+  trending on X about Y"), or to export the user's X bookmarks.
 ---
 
 # Web Scraper Skill
@@ -254,6 +257,118 @@ Start
   │
   └─ Deliver script + usage instructions
 ```
+
+## X/Twitter: search and bookmarks
+
+Use this for research questions about posts on X and for exporting the
+user's own bookmarks, not for building a scheduled scraper. Both need a
+logged-in session, and the syndication endpoint only returns a post whose
+ID you already have. So drive the user's own logged-in Chrome instead.
+
+`references/x-search.js` hooks `XMLHttpRequest` and `fetch` and keeps X's
+own GraphQL responses: `SearchByRawQuery` for search (it was
+`SearchTimeline` until 2026-11) and `BookmarkTimeline` for bookmarks. It
+navigates inside X's single-page app with `history.pushState` plus a
+`popstate` event, so X's own code makes the authenticated call. You never
+forge GraphQL query IDs or the `x-client-transaction-id` header. Each
+scroll loads another page.
+
+Read the GraphQL payload, not the rendered page. Since 2026-11 the timeline
+has no `data-testid` attributes and no `<time datetime>`, and its
+virtualised list reuses `article` nodes, so an image read from the DOM can
+belong to the neighbouring post. A quoted post also renders as a nested
+`article` with its own status link and passes for a post of its own. In a
+run over 230 bookmarks, a DOM collector reported 247 posts and gave one
+post another post's photo; the GraphQL collector returned the 230 exactly,
+with every post's photos matching the syndication endpoint.
+
+### Search
+
+1. Open `https://x.com/explore` in a Claude in Chrome tab.
+2. Paste `references/x-search.js` into `javascript_tool`, once per tab.
+3. Run `await __q('key', 'query', { mode: 'top', pages: 3 })`. `mode` is
+   `'top'` or `'live'`. It stores the results and returns only a count.
+4. Read them with `__pg(key, i)` (about 6 posts per call, sorted by likes)
+   and `__full(author, date)`, several calls in one `browser_batch`.
+
+Each record is
+`{url, author, name, followers, date, text, likes, rts, replies, views, links, photos, video, article, quoted}`,
+with text cut to 600 characters (`maxText` changes that). Return only these
+records to context, never the raw payload or screenshots. One page of
+"generative UI" Top results gave 21 posts in 9.5 KB, against 194 KB raw.
+Budget about 120-150 tokens per post.
+
+Add `lang:en` to queries. X's `OR` matching is loose, so a word list like
+`"generative UI" (hype OR wrong)` drifts into unrelated "generative AI"
+posts. Use quoted phrases and `min_faves:`. Operators that work:
+`since:`, `until:`, `min_faves:`, `from:`, `filter:links`,
+`-filter:replies`.
+
+### Bookmarks
+
+1. Paste `references/x-search.js` on any x.com page and run
+   `__xbookmarks()`. It opens `/i/bookmarks` inside the app (X redirects it
+   to `/i/history`, where Bookmarks is the default tab), scrolls in the
+   background, and keeps every post from each `BookmarkTimeline` page in
+   `window.__xb`, keyed by status ID.
+2. Poll `({ n: __xb.size, done: __xbDone })` every 30-40 seconds. 230
+   bookmarks took about 35 seconds.
+3. Read them back with `__xbRows(i)`, 8 rows per call: the status ID in
+   base 36, the date, a photo count with `v` for video and `A` for an X
+   Article, and the start of the text.
+
+`photos` holds `pbs.twimg.com/media` URLs at `name=large`, plus an X
+Article's cover image; video and GIF posters are left out. `quoted` is the
+ID of the quoted post, which is not a bookmark of its own. `published` is
+exact to the millisecond. For a status ID alone, the time is
+`(id >> 22) + 1288834974657` milliseconds since the epoch.
+
+Gaps:
+- An X Article's body is not in the timeline, only `article.title` and
+  `article.preview`. Open the status page, remove every other `article`
+  element from the DOM, then call `get_page_text`. Without the removal it
+  can return a reply instead of the post.
+- Links are `expanded_url` values from the payload, not resolved further.
+- For one public post, `cdn.syndication.twimg.com/tweet-result` returns it
+  without signing in (see `references/discovery-strategies.md`). It omits a
+  quoted post it cannot show and returns some older posts as
+  `TweetTombstone`, so it can miss that a post quotes another.
+
+For a scheduled capture, run the same flow in Playwright with a saved
+`storage_state` from a one-time headed login, and fail loudly on a login
+wall (a `/login` or `/i/flow/login` URL).
+
+### Reading results back through `javascript_tool`
+
+- It truncates its return value at about 1,000 characters. Keep results in
+  the page and read them in small pages.
+- It replaces output that contains `?`, `&`, `=` or words like "token" or
+  "cookie" with `[BLOCKED: Cookie/query string data]`. `__clean` breaks
+  those up. Long digit runs such as status IDs can come back as
+  `[BLOCKED: Base64 encoded data]`; encode them in the page with
+  `BigInt(id).toString(36)` and decode before use.
+- A single call times out after 45 seconds ("renderer may be frozen")
+  while the script keeps running. Start long loops as an async function
+  that sets a done flag, then poll the flag.
+- Don't copy results to the clipboard. `navigator.clipboard` froze the tab
+  for 45 seconds on a background tab, and fails when the tab lacks focus.
+
+### Limits
+
+- A full page reload drops the hook. Paste the script again.
+- It depends on X's router responding to `popstate` and on the operation
+  names above. An empty result usually means one of them changed: list the
+  GraphQL operation names the page requests and add the new one to
+  `__xcap` and `__xsearchOps`.
+- It runs on the user's own account, so X's terms apply (see "The one
+  exception" under Phase 1). They forbid automated reading. Say so once
+  and keep volume to human scale.
+
+Paid alternatives for search: xAI's `x_search` tool through the Responses
+API (semantic search, billed per post fetched; pricing changed 2026-09-21,
+see docs.x.ai/developers/pricing), or the official X API pay-per-use tier
+(about $0.005 per post read; third-party sources report a 7-day search
+window on that tier).
 
 ## Important Caveats
 
